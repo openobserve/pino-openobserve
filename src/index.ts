@@ -97,6 +97,10 @@ interface StreamStatus {
 const PINO_TIME =
   /^\{"[^"\\]+":(?:\d+|"[^"\\]*"),"time":(\d{10,19}(?:\.\d+)?(?=[,}])|"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})")/;
 
+// pino gives the worker ~10 s at exit, too short to drain a backlog `batchSize` lines at a time.
+// Well under OpenObserve's default request limit (ZO_PAYLOAD_LIMIT, 200 MB).
+const DRAIN_BATCH_BYTES = 5 * 1024 * 1024;
+
 /**
  * Adds `_timestamp` from pino's `time`, so OpenObserve keeps the time a log was written
  * rather than the time its batch arrived. Any other line is sent unchanged.
@@ -118,6 +122,17 @@ function rejectedStreams(result: unknown): StreamStatus[] {
   return Array.isArray(status)
     ? status.filter((s: StreamStatus) => (s?.failed ?? 0) > 0)
     : [];
+}
+
+/**
+ * The parsed JSON body, or the raw text when it isn't JSON (an empty 2xx from a proxy, say).
+ */
+function parseBody(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
 }
 
 export class OpenobserveTransport extends Transform {
@@ -242,9 +257,7 @@ export class OpenobserveTransport extends Transform {
       return Promise.resolve();
     }
 
-    const bulkLogs =
-      this.logs.splice(0, this.options.batchSize!).map(withTimestamp).join("\n") +
-      "\n";
+    const bulkLogs = this.takeBatch().map(withTimestamp).join("\n") + "\n";
 
     this.apiCallInProgress = true;
     this.sending = this.post(bulkLogs).finally(() => {
@@ -253,6 +266,20 @@ export class OpenobserveTransport extends Transform {
       this.scheduleSendLogs();
     });
     return this.sending;
+  }
+
+  private takeBatch(): string[] {
+    if (!this.ending) {
+      return this.logs.splice(0, this.options.batchSize!);
+    }
+    let count = 0;
+    let bytes = 0;
+    while (count < this.logs.length) {
+      bytes += Buffer.byteLength(this.logs[count]) + 1;
+      if (count > 0 && bytes > DRAIN_BATCH_BYTES) break;
+      count++;
+    }
+    return this.logs.splice(0, count);
   }
 
   private async post(bulkLogs: string): Promise<void> {
@@ -279,7 +306,7 @@ export class OpenobserveTransport extends Transform {
         return;
       }
 
-      const result = await response.json();
+      const result = parseBody(await response.text());
       const rejected = rejectedStreams(result);
       if (rejected.length > 0) {
         if (!silentError)

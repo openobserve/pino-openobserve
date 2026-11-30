@@ -462,7 +462,11 @@ describe("OpenobserveTransport", () => {
     await new Promise<void>((resolve) => split.end(resolve));
 
     const bodies = fetchMock.mock.calls.map((call: any[]) => call[1].body);
-    expect(bodies).toEqual([a, b, c.toString()]);
+    expect(bodies[0]).toBe(a);
+    expect(bodies.join("")).toBe(a + b + c.toString());
+    for (const body of bodies) {
+      expect(() => body.trim().split("\n").map((l: string) => JSON.parse(l))).not.toThrow();
+    }
     split.destroy();
   });
 
@@ -506,5 +510,41 @@ describe("OpenobserveTransport", () => {
 
     expect(console.error).toHaveBeenCalledWith("OpenObserve rejected some logs:", result.status);
     expect(console.log).not.toHaveBeenCalled();
+  });
+
+  /**
+   * Verifies that the backlog left at shutdown goes out in batches capped by size, not by
+   * batchSize, so it can be sent within the time pino allows the worker at exit.
+   */
+  it("should drain the backlog in size-capped batches when the stream ends", async () => {
+    jest.useRealTimers();
+    const fetchMock = jest.fn(() => Promise.resolve(new Response("{}")));
+    global.fetch = fetchMock as any;
+    const backlog = new OpenobserveTransport({ ...validOptions, timeThreshold: 60000, silentSuccess: true });
+
+    const line = `{"level":30,"msg":"${"x".repeat(2000)}"}\n`;
+    for (let i = 0; i < 3000; i++) backlog._transform(line, "utf-8", jest.fn());
+    await new Promise<void>((resolve) => backlog.end(resolve));
+
+    const sizes = fetchMock.mock.calls.map((call: any[]) => call[1].body.split("\n").length - 1);
+    expect(sizes[0]).toBe(100);
+    expect(sizes.length).toBe(3);
+    expect(sizes.reduce((a: number, b: number) => a + b, 0)).toBe(3000);
+  });
+
+  /**
+   * Verifies that a 2xx response with an empty body counts as a success.
+   */
+  it("should treat an empty 2xx response as a success", async () => {
+    global.fetch = jest.fn(() => Promise.resolve(new Response(null, { status: 204 })));
+    console.log = jest.fn();
+    console.error = jest.fn();
+    const quiet = new OpenobserveTransport({ ...validOptions, silentSuccess: true });
+
+    quiet["logs"] = ["a"];
+    await quiet["sendLogs"]();
+
+    expect(console.error).not.toHaveBeenCalled();
+    quiet.destroy();
   });
 });
