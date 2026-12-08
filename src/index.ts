@@ -100,6 +100,8 @@ const PINO_TIME =
 // pino gives the worker ~10 s at exit, too short to drain a backlog `batchSize` lines at a time.
 // Well under OpenObserve's default request limit (ZO_PAYLOAD_LIMIT, 200 MB).
 const DRAIN_BATCH_BYTES = 5 * 1024 * 1024;
+// Requests in flight while draining, so a slow server still takes the backlog before the cutoff.
+const DRAIN_CONCURRENCY = 4;
 
 /**
  * Adds `_timestamp` from pino's `time`, so OpenObserve keeps the time a log was written
@@ -144,6 +146,7 @@ export class OpenobserveTransport extends Transform {
   private apiCallInProgress: boolean;
   private sending: Promise<void> | null;
   private ending: boolean;
+  private drainBatchBytes: number;
   private apiUrl: string;
 
   constructor(options: TransportOptions) {
@@ -175,6 +178,7 @@ export class OpenobserveTransport extends Transform {
     this.apiCallInProgress = false;
     this.sending = null;
     this.ending = false;
+    this.drainBatchBytes = DRAIN_BATCH_BYTES;
 
     process.on("beforeExit", () => {
       if (this.logs.length > 0 && !this.apiCallInProgress) {
@@ -233,9 +237,11 @@ export class OpenobserveTransport extends Transform {
   }
 
   private async drain(): Promise<void> {
-    while (this.sending || this.logs.length > 0) {
-      await (this.sending ?? this.sendLogs());
-    }
+    if (this.sending) await this.sending;
+    const worker = async () => {
+      while (this.logs.length > 0) await this.post(this.takeBatch());
+    };
+    await Promise.all(Array.from({ length: DRAIN_CONCURRENCY }, worker));
   }
 
   private scheduleSendLogs(): void {
@@ -257,10 +263,8 @@ export class OpenobserveTransport extends Transform {
       return Promise.resolve();
     }
 
-    const bulkLogs = this.takeBatch().map(withTimestamp).join("\n") + "\n";
-
     this.apiCallInProgress = true;
-    this.sending = this.post(bulkLogs).finally(() => {
+    this.sending = this.post(this.takeBatch()).finally(() => {
       this.apiCallInProgress = false;
       this.sending = null;
       this.scheduleSendLogs();
@@ -270,20 +274,24 @@ export class OpenobserveTransport extends Transform {
 
   private takeBatch(): string[] {
     if (!this.ending) {
-      return this.logs.splice(0, this.options.batchSize!);
+      return this.logs.splice(0, this.options.batchSize!).map(withTimestamp);
     }
-    let count = 0;
+    const batch: string[] = [];
     let bytes = 0;
-    while (count < this.logs.length) {
-      bytes += Buffer.byteLength(this.logs[count]) + 1;
-      if (count > 0 && bytes > DRAIN_BATCH_BYTES) break;
-      count++;
+    while (batch.length < this.logs.length) {
+      // measured after `_timestamp` is added, as that is what goes over the wire
+      const line = withTimestamp(this.logs[batch.length]);
+      bytes += Buffer.byteLength(line) + 1;
+      if (batch.length > 0 && bytes > this.drainBatchBytes) break;
+      batch.push(line);
     }
-    return this.logs.splice(0, count);
+    this.logs.splice(0, batch.length);
+    return batch;
   }
 
-  private async post(bulkLogs: string): Promise<void> {
+  private async post(lines: string[]): Promise<void> {
     const { auth, silentSuccess, silentError } = this.options;
+    const bulkLogs = lines.join("\n") + "\n";
     try {
       const response = await fetch(this.apiUrl, {
         method: "POST",
@@ -295,6 +303,15 @@ export class OpenobserveTransport extends Transform {
         },
         body: bulkLogs,
       });
+
+      if (response.status === 413 && lines.length > 1) {
+        // a proxy caps the body below ours: halve until it fits, and keep later drain batches under it
+        this.drainBatchBytes = Math.min(this.drainBatchBytes, Math.floor(Buffer.byteLength(bulkLogs) / 2));
+        const half = Math.ceil(lines.length / 2);
+        await this.post(lines.slice(0, half));
+        await this.post(lines.slice(half));
+        return;
+      }
 
       if (!response.ok) {
         if (!silentError)
@@ -312,7 +329,7 @@ export class OpenobserveTransport extends Transform {
         if (!silentError)
           console.error("OpenObserve rejected some logs:", rejected);
       } else if (!silentSuccess) {
-        console.log("successful: ", result);
+        console.log("successful: ", result === "" ? `${response.status} ${response.statusText}` : result);
       }
     } catch (error) {
       if (!silentError) console.error("Failed to send logs:", error);

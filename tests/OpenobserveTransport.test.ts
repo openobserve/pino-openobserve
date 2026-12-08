@@ -547,4 +547,93 @@ describe("OpenobserveTransport", () => {
     expect(console.error).not.toHaveBeenCalled();
     quiet.destroy();
   });
+
+  /**
+   * Verifies that a batch a proxy rejects as too large is split until each part fits.
+   */
+  it("should split a batch rejected with 413 and resend the halves", async () => {
+    const received: string[] = [];
+    global.fetch = jest.fn((_url: string, init: RequestInit) => {
+      const body = init.body as string;
+      if (body.length > 250) return Promise.resolve(new Response("", { status: 413 }));
+      received.push(...body.trim().split("\n"));
+      return Promise.resolve(new Response("{}"));
+    }) as unknown as typeof fetch;
+    console.error = jest.fn();
+    const lines = Array.from({ length: 8 }, (_, i) => `{"i":${i},"msg":"${"x".repeat(80)}"}`);
+
+    transport["logs"] = [...lines];
+    await transport["sendLogs"]();
+
+    expect(received).toEqual(lines);
+    expect(console.error).not.toHaveBeenCalled();
+  });
+
+  /**
+   * Verifies that a single line over the proxy limit is reported, not retried forever.
+   */
+  it("should report a single line rejected with 413", async () => {
+    global.fetch = jest.fn(() => Promise.resolve(new Response("", { status: 413 }))) as unknown as typeof fetch;
+    console.error = jest.fn();
+
+    transport["logs"] = ["a", "b"];
+    await transport["sendLogs"]();
+
+    expect(global.fetch).toHaveBeenCalledTimes(3);
+    expect(console.error).toHaveBeenCalledTimes(2);
+  });
+
+  /**
+   * Verifies that the drain cap counts the `_timestamp` added to each line.
+   */
+  it("should keep drain batches under the cap after adding _timestamp", async () => {
+    jest.useRealTimers();
+    const fetchMock = jest.fn((_url: string, _init: RequestInit) => Promise.resolve(new Response("{}")));
+    global.fetch = fetchMock as unknown as typeof fetch;
+    const capped = new OpenobserveTransport({ ...validOptions, batchSize: 1000, silentSuccess: true });
+    capped["drainBatchBytes"] = 1000;
+
+    const line = `{"level":30,"time":1700000000000,"msg":"${"x".repeat(60)}"}\n`;
+    for (let i = 0; i < 100; i++) capped._transform(line, "utf-8", jest.fn());
+    await new Promise<void>((resolve) => capped.end(resolve));
+
+    const bodies = fetchMock.mock.calls.map((call) => call[1].body as string);
+    expect(bodies.every((body) => Buffer.byteLength(body) <= 1000)).toBe(true);
+    expect(bodies.join("").trim().split("\n").length).toBe(100);
+  });
+
+  /**
+   * Verifies that the backlog goes out over several requests at once when the stream ends.
+   */
+  it("should drain with several requests in flight", async () => {
+    jest.useRealTimers();
+    let inFlight = 0;
+    let maxInFlight = 0;
+    global.fetch = jest.fn(async () => {
+      maxInFlight = Math.max(maxInFlight, ++inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      inFlight--;
+      return new Response("{}");
+    }) as unknown as typeof fetch;
+    const backlog = new OpenobserveTransport({ ...validOptions, batchSize: 1000, silentSuccess: true });
+    backlog["drainBatchBytes"] = 1000;
+
+    for (let i = 0; i < 100; i++) backlog._transform(`{"msg":"${"x".repeat(90)}"}\n`, "utf-8", jest.fn());
+    await new Promise<void>((resolve) => backlog.end(resolve));
+
+    expect(maxInFlight).toBe(4);
+  });
+
+  /**
+   * Verifies that an empty 2xx response logs its status rather than a blank result.
+   */
+  it("should log the status of an empty 2xx response", async () => {
+    global.fetch = jest.fn(() => Promise.resolve(new Response(null, { status: 204, statusText: "No Content" }))) as unknown as typeof fetch;
+    console.log = jest.fn();
+
+    transport["logs"] = ["a"];
+    await transport["sendLogs"]();
+
+    expect(console.log).toHaveBeenCalledWith("successful: ", "204 No Content");
+  });
 });
