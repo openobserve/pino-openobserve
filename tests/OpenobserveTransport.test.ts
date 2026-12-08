@@ -20,6 +20,10 @@ describe("OpenobserveTransport", () => {
    */
   let transport: OpenobserveTransport;
 
+  const originalFetch = global.fetch;
+  const originalLog = console.log;
+  const originalError = console.error;
+
   /**
    * This method is called before each test. It resets the mocks and
    * initializes a new instance of the OpenobserveTransport class with
@@ -37,7 +41,11 @@ describe("OpenobserveTransport", () => {
    */
   afterEach(() => {
     jest.clearAllTimers(); // Clear timers after each test
+    jest.useRealTimers();
     transport.destroy(); // Call the destroy method
+    global.fetch = originalFetch;
+    console.log = originalLog;
+    console.error = originalError;
   });
 
   /**
@@ -297,8 +305,6 @@ describe("OpenobserveTransport", () => {
    * logs to the OpenObserve API fails and the silentError option is false.
    */
   it("should log error if send fails and silentError is false", async () => {
-    // Use fake timers to control async behavior
-    jest.useFakeTimers();
 
     // Mock the fetch function to simulate a successful API response
     global.fetch = jest.fn(() =>
@@ -333,6 +339,7 @@ describe("OpenobserveTransport", () => {
       "Failed to send logs:",
       expect.any(Error)
     );
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   /**
@@ -341,6 +348,7 @@ describe("OpenobserveTransport", () => {
    */
   it("should respect silentSuccess and silentError options", async () => {
     // Cast fetch as a mocked function and set up a successful response
+    global.fetch = jest.fn();
     const fetchMock = fetch as jest.MockedFunction<typeof fetch>;
     fetchMock.mockResolvedValue(
       new Response(JSON.stringify({ statusText: "ok" }), { status: 200 })
@@ -380,7 +388,6 @@ describe("OpenobserveTransport", () => {
    * The console.error function should be called with the error message and status code.
    */
   it("should handle non-200 response status as error", async () => {
-    jest.useFakeTimers();
 
     // Mock the fetch function to simulate a 500 Internal Server Error response
     global.fetch = jest.fn(() =>
@@ -591,7 +598,7 @@ describe("OpenobserveTransport", () => {
     const fetchMock = jest.fn((_url: string, _init: RequestInit) => Promise.resolve(new Response("{}")));
     global.fetch = fetchMock as unknown as typeof fetch;
     const capped = new OpenobserveTransport({ ...validOptions, batchSize: 1000, silentSuccess: true });
-    capped["drainBatchBytes"] = 1000;
+    capped["maxBatchBytes"] = 1000;
 
     const line = `{"level":30,"time":1700000000000,"msg":"${"x".repeat(60)}"}\n`;
     for (let i = 0; i < 100; i++) capped._transform(line, "utf-8", jest.fn());
@@ -616,7 +623,7 @@ describe("OpenobserveTransport", () => {
       return new Response("{}");
     }) as unknown as typeof fetch;
     const backlog = new OpenobserveTransport({ ...validOptions, batchSize: 1000, silentSuccess: true });
-    backlog["drainBatchBytes"] = 1000;
+    backlog["maxBatchBytes"] = 1000;
 
     for (let i = 0; i < 100; i++) backlog._transform(`{"msg":"${"x".repeat(90)}"}\n`, "utf-8", jest.fn());
     await new Promise<void>((resolve) => backlog.end(resolve));
@@ -635,5 +642,212 @@ describe("OpenobserveTransport", () => {
     await transport["sendLogs"]();
 
     expect(console.log).toHaveBeenCalledWith("successful: ", "204 No Content");
+  });
+
+  /**
+   * Verifies that once a 413 shows the proxy limit, later normal batches stay under it.
+   */
+  it("should keep normal batches under the size a 413 revealed", async () => {
+    const statuses: number[] = [];
+    global.fetch = jest.fn((_url: string, init: RequestInit) => {
+      const status = (init.body as string).length > 250 ? 413 : 200;
+      statuses.push(status);
+      return Promise.resolve(new Response("{}", { status }));
+    }) as unknown as typeof fetch;
+    const lines = Array.from({ length: 8 }, (_, i) => `{"i":${i},"msg":"${"x".repeat(80)}"}`);
+
+    transport["logs"] = [...lines];
+    await transport["sendLogs"]();
+    statuses.length = 0;
+    transport["logs"] = [...lines];
+    await transport["sendLogs"]();
+
+    expect(statuses).not.toContain(413);
+  });
+
+  /**
+   * Verifies that an object write stays its own record even while a partial line is held.
+   */
+  it("should not join an object write to a held partial line", () => {
+    const direct = new OpenobserveTransport({ ...validOptions, timeThreshold: 60000 });
+
+    direct._transform('{"a":1', "utf-8", jest.fn());
+    direct._transform({ b: 2 }, "utf-8", jest.fn());
+    direct._transform("}\n", "utf-8", jest.fn());
+
+    expect(direct["logs"]).toEqual(['{"b":2}', '{"a":1}']);
+    direct.destroy();
+  });
+
+  /**
+   * Verifies that a batch is sent once more after a 5xx.
+   */
+  it("should retry a batch once after a 5xx", async () => {
+    const fetchMock = jest
+      .fn()
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(new Response("{}"));
+    global.fetch = fetchMock as unknown as typeof fetch;
+    console.error = jest.fn();
+
+    transport["logs"] = ["a"];
+    await transport["sendLogs"]();
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(console.error).not.toHaveBeenCalled();
+  });
+
+  /**
+   * Verifies that a stalled server ends the drain at the deadline and reports what was left.
+   */
+  it("should stop the drain at the exit deadline and report the logs left", async () => {
+    jest.useFakeTimers();
+    global.fetch = jest.fn(
+      (_url: string, init: RequestInit) =>
+        new Promise<Response>((_resolve, reject) =>
+          init.signal!.addEventListener("abort", () => reject(new Error("aborted")))
+        )
+    ) as unknown as typeof fetch;
+    console.error = jest.fn();
+    const stalled = new OpenobserveTransport({ ...validOptions, batchSize: 1000 });
+    stalled["maxBatchBytes"] = 1;
+
+    for (let i = 0; i < 10; i++) stalled._transform(`{"i":${i}}\n`, "utf-8", jest.fn());
+    const ended = new Promise<void>((resolve) => stalled.end(resolve));
+    await jest.advanceTimersByTimeAsync(9000);
+    await ended;
+
+    expect(global.fetch).toHaveBeenCalledTimes(4);
+    expect(console.error).toHaveBeenCalledWith("Failed to send logs:", 6, "still buffered at the exit deadline");
+  });
+
+  /**
+   * Verifies that ending the stream waits for a request already in flight.
+   */
+  it("should finish ending only after the request in flight", async () => {
+    let respond: (response: Response) => void = () => undefined;
+    global.fetch = jest.fn(() => new Promise<Response>((resolve) => (respond = resolve))) as unknown as typeof fetch;
+    const inFlight = new OpenobserveTransport({ ...validOptions, silentSuccess: true });
+
+    inFlight["logs"] = ["a"];
+    inFlight["sendLogs"]();
+    let ended = false;
+    inFlight.end(() => (ended = true));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(ended).toBe(false);
+
+    respond(new Response("{}"));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(ended).toBe(true);
+  });
+
+  /**
+   * Verifies that ending the stream clears the timer and sends a last line with no newline.
+   */
+  it("should clear the timer and send the trailing partial line on end", async () => {
+    const fetchMock = jest.fn((_url: string, _init: RequestInit) => Promise.resolve(new Response("{}")));
+    global.fetch = fetchMock as unknown as typeof fetch;
+    const tail = new OpenobserveTransport({ ...validOptions, timeThreshold: 60000, silentSuccess: true });
+
+    tail.write(Buffer.from('{"a":1}\n{"b":2}'));
+    expect(tail["timer"]).not.toBeNull();
+    await new Promise<void>((resolve) => tail.end(resolve));
+
+    expect(tail["timer"]).toBeNull();
+    expect(fetchMock.mock.calls[0][1].body).toBe('{"a":1}\n{"b":2}\n');
+  });
+
+  /**
+   * Verifies that silentError also hides records rejected in a 200 response.
+   */
+  it("should not report rejected records when silentError is true", async () => {
+    const result = { code: 200, status: [{ name: "s", successful: 0, failed: 1 }] };
+    global.fetch = jest.fn(() => Promise.resolve(new Response(JSON.stringify(result)))) as unknown as typeof fetch;
+    console.error = jest.fn();
+    const quiet = new OpenobserveTransport({ ...validOptions, silentError: true });
+
+    quiet["logs"] = ["a"];
+    await quiet["sendLogs"]();
+
+    expect(console.error).not.toHaveBeenCalled();
+    quiet.destroy();
+  });
+
+  /**
+   * Verifies that destroying the stream removes its beforeExit listener and pending timer.
+   */
+  it("should remove the beforeExit listener and timer on destroy", () => {
+    const before = process.listenerCount("beforeExit");
+    const temp = new OpenobserveTransport({ ...validOptions, timeThreshold: 60000 });
+    temp._transform("a\n", "utf-8", jest.fn());
+    expect(process.listenerCount("beforeExit")).toBe(before + 1);
+
+    temp.destroy();
+
+    expect(process.listenerCount("beforeExit")).toBe(before);
+    expect(temp["timer"]).toBeNull();
+  });
+
+  /**
+   * Verifies that a batch due after the exit deadline (a 413 half, say) is reported, not sent.
+   */
+  it("should not send a batch after the exit deadline", async () => {
+    global.fetch = jest.fn() as unknown as typeof fetch;
+    console.error = jest.fn();
+
+    transport["drainDeadline"] = Date.now() - 1;
+    await transport["post"](["a", "b"]);
+
+    expect(global.fetch).not.toHaveBeenCalled();
+    expect(console.error).toHaveBeenCalledWith("Failed to send logs:", 2, "not sent before the exit deadline");
+  });
+
+  /**
+   * Verifies that an object write with no JSON form is skipped instead of breaking later batches.
+   */
+  it("should skip an object write that has no JSON form", () => {
+    const direct = new OpenobserveTransport({ ...validOptions, timeThreshold: 60000 });
+
+    direct._transform(() => undefined, "utf-8", jest.fn());
+    direct._transform({ a: 1 }, "utf-8", jest.fn());
+
+    expect(direct["logs"]).toEqual(['{"a":1}']);
+    direct.destroy();
+  });
+
+  /**
+   * Verifies that destroying the stream aborts the request in flight and sends nothing more.
+   */
+  it("should abort the request in flight and send nothing more after destroy", async () => {
+    global.fetch = jest.fn(
+      (_url: string, init: RequestInit) =>
+        new Promise<Response>((_resolve, reject) =>
+          init.signal!.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")))
+        )
+    ) as unknown as typeof fetch;
+    console.error = jest.fn();
+    const temp = new OpenobserveTransport({ ...validOptions, batchSize: 1, timeThreshold: 10 });
+
+    temp["logs"] = ["a", "b"];
+    const sending = temp["sendLogs"]();
+    temp.destroy();
+    await sending;
+    await new Promise((resolve) => setTimeout(resolve, 600));
+
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+    expect(temp["timer"]).toBeNull();
+  });
+
+  /**
+   * Verifies that a 500, which may follow a stored batch, is not retried.
+   */
+  it("should not retry a 500", async () => {
+    global.fetch = jest.fn(() => Promise.resolve(new Response(null, { status: 500 }))) as unknown as typeof fetch;
+    console.error = jest.fn();
+
+    transport["logs"] = ["a"];
+    await transport["sendLogs"]();
+
+    expect(global.fetch).toHaveBeenCalledTimes(1);
   });
 });

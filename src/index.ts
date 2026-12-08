@@ -99,9 +99,13 @@ const PINO_TIME =
 
 // pino gives the worker ~10 s at exit, too short to drain a backlog `batchSize` lines at a time.
 // Well under OpenObserve's default request limit (ZO_PAYLOAD_LIMIT, 200 MB).
-const DRAIN_BATCH_BYTES = 5 * 1024 * 1024;
-// Requests in flight while draining, so a slow server still takes the backlog before the cutoff.
+const MAX_BATCH_BYTES = 5 * 1024 * 1024;
+// Batches can land out of order; only lines without pino's `time` (so no `_timestamp`) show it.
 const DRAIN_CONCURRENCY = 4;
+// Just inside pino's ~10 s exit window, so a stalled drain is cut off and reported, not killed.
+const DRAIN_DEADLINE_MS = 9000;
+const REQUEST_TIMEOUT_MS = 30000;
+const RETRY_DELAY_MS = 500;
 
 /**
  * Adds `_timestamp` from pino's `time`, so OpenObserve keeps the time a log was written
@@ -146,7 +150,10 @@ export class OpenobserveTransport extends Transform {
   private apiCallInProgress: boolean;
   private sending: Promise<void> | null;
   private ending: boolean;
-  private drainBatchBytes: number;
+  private maxBatchBytes: number;
+  private drainDeadline: number;
+  private requests: Set<AbortController>;
+  private onBeforeExit: () => void;
   private apiUrl: string;
 
   constructor(options: TransportOptions) {
@@ -178,13 +185,16 @@ export class OpenobserveTransport extends Transform {
     this.apiCallInProgress = false;
     this.sending = null;
     this.ending = false;
-    this.drainBatchBytes = DRAIN_BATCH_BYTES;
+    this.maxBatchBytes = MAX_BATCH_BYTES;
+    this.drainDeadline = Infinity;
+    this.requests = new Set();
 
-    process.on("beforeExit", () => {
+    this.onBeforeExit = () => {
       if (this.logs.length > 0 && !this.apiCallInProgress) {
         this.sendLogs();
       }
-    });
+    };
+    process.on("beforeExit", this.onBeforeExit);
 
     // nothing is ever pushed, but the readable side must end for `close`, which pino awaits at exit
     this.resume();
@@ -204,16 +214,19 @@ export class OpenobserveTransport extends Transform {
   }
 
   _transform(
-    chunk: any,
+    chunk: unknown,
     encoding: BufferEncoding,
     callback: TransformCallback
   ): void {
-    const text =
-      typeof chunk === "string"
-        ? chunk
-        : Buffer.isBuffer(chunk)
-        ? this.decoder.write(chunk)
-        : `${JSON.stringify(chunk)}\n`;
+    if (typeof chunk !== "string" && !Buffer.isBuffer(chunk)) {
+      // a whole record, so it must not join a partial line still waiting for its end
+      const line: string | undefined = JSON.stringify(chunk);
+      if (line !== undefined) this.logs.push(line);
+      this.scheduleSendLogs();
+      callback();
+      return;
+    }
+    const text = typeof chunk === "string" ? chunk : this.decoder.write(chunk);
     // pino's worker can end a chunk partway through a line: hold the tail until the rest arrives
     const lines = (this.pending + text).split("\n");
     this.pending = lines.pop()!;
@@ -236,16 +249,33 @@ export class OpenobserveTransport extends Transform {
     this.drain().then(() => callback(), callback);
   }
 
+  _destroy(error: Error | null, callback: (error: Error | null) => void): void {
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    process.off("beforeExit", this.onBeforeExit);
+    this.requests.forEach((request) => request.abort());
+    callback(error);
+  }
+
   private async drain(): Promise<void> {
-    if (this.sending) await this.sending;
+    this.drainDeadline = Date.now() + DRAIN_DEADLINE_MS;
+    const cutoff = setTimeout(() => this.requests.forEach((request) => request.abort()), DRAIN_DEADLINE_MS);
     const worker = async () => {
-      while (this.logs.length > 0) await this.post(this.takeBatch());
+      while (this.logs.length > 0 && Date.now() < this.drainDeadline) await this.post(this.takeBatch());
     };
-    await Promise.all(Array.from({ length: DRAIN_CONCURRENCY }, worker));
+    await Promise.all([this.sending, ...Array.from({ length: DRAIN_CONCURRENCY }, worker)]);
+    clearTimeout(cutoff);
+    if (this.logs.length > 0) {
+      if (!this.options.silentError)
+        console.error("Failed to send logs:", this.logs.length, "still buffered at the exit deadline");
+      this.logs = [];
+    }
   }
 
   private scheduleSendLogs(): void {
-    if (this.ending) return;
+    if (this.ending || this.destroyed) return;
     const { batchSize, timeThreshold } = this.options;
     if (this.logs.length >= batchSize! && !this.apiCallInProgress) {
       this.sendLogs();
@@ -273,25 +303,76 @@ export class OpenobserveTransport extends Transform {
   }
 
   private takeBatch(): string[] {
-    if (!this.ending) {
-      return this.logs.splice(0, this.options.batchSize!).map(withTimestamp);
-    }
+    const count = this.ending ? this.logs.length : Math.min(this.options.batchSize!, this.logs.length);
     const batch: string[] = [];
     let bytes = 0;
-    while (batch.length < this.logs.length) {
+    while (batch.length < count) {
       // measured after `_timestamp` is added, as that is what goes over the wire
       const line = withTimestamp(this.logs[batch.length]);
       bytes += Buffer.byteLength(line) + 1;
-      if (batch.length > 0 && bytes > this.drainBatchBytes) break;
+      if (batch.length > 0 && bytes > this.maxBatchBytes) break;
       batch.push(line);
     }
     this.logs.splice(0, batch.length);
     return batch;
   }
 
-  private async post(lines: string[]): Promise<void> {
-    const { auth, silentSuccess, silentError } = this.options;
+  private async post(lines: string[], attempt = 1): Promise<void> {
+    const { silentSuccess, silentError } = this.options;
     const bulkLogs = lines.join("\n") + "\n";
+    // the cutoff only aborts requests already in flight, so a 413 half or retry must check too
+    if (Date.now() >= this.drainDeadline) {
+      if (!silentError) console.error("Failed to send logs:", lines.length, "not sent before the exit deadline");
+      return;
+    }
+    let reply: { response: Response; text: string };
+    try {
+      reply = await this.request(bulkLogs);
+    } catch (error) {
+      // an aborted request may already be stored, so only a failed connection is retried
+      const aborted = error instanceof Error && error.name === "AbortError";
+      if ((aborted || !(await this.retried(lines, attempt))) && !silentError)
+        console.error("Failed to send logs:", error);
+      return;
+    }
+    const { response, text } = reply;
+
+    if (response.status === 413 && lines.length > 1) {
+      // a proxy caps the body below ours: halve until it fits, and keep later batches under it
+      this.maxBatchBytes = Math.min(this.maxBatchBytes, Math.floor(Buffer.byteLength(bulkLogs) / 2));
+      const half = Math.ceil(lines.length / 2);
+      await this.post(lines.slice(0, half));
+      await this.post(lines.slice(half));
+      return;
+    }
+
+    if (!response.ok) {
+      // 503 means the batch was not taken; other 5xx may follow a stored batch
+      if (response.status === 503 && (await this.retried(lines, attempt))) return;
+      if (!silentError)
+        console.error(
+          "Failed to send logs:",
+          response.status,
+          response.statusText
+        );
+      return;
+    }
+
+    const result = parseBody(text);
+    const rejected = rejectedStreams(result);
+    if (rejected.length > 0) {
+      if (!silentError)
+        console.error("OpenObserve rejected some logs:", rejected);
+    } else if (!silentSuccess) {
+      console.log("successful: ", result === "" ? `${response.status} ${response.statusText}` : result);
+    }
+  }
+
+  private async request(body: string): Promise<{ response: Response; text: string }> {
+    const { auth } = this.options;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    this.requests.add(controller);
     try {
       const response = await fetch(this.apiUrl, {
         method: "POST",
@@ -301,39 +382,24 @@ export class OpenobserveTransport extends Transform {
           ).toString("base64")}`,
           "Content-Type": "application/json",
         },
-        body: bulkLogs,
+        body,
+        signal: controller.signal,
       });
-
-      if (response.status === 413 && lines.length > 1) {
-        // a proxy caps the body below ours: halve until it fits, and keep later drain batches under it
-        this.drainBatchBytes = Math.min(this.drainBatchBytes, Math.floor(Buffer.byteLength(bulkLogs) / 2));
-        const half = Math.ceil(lines.length / 2);
-        await this.post(lines.slice(0, half));
-        await this.post(lines.slice(half));
-        return;
-      }
-
-      if (!response.ok) {
-        if (!silentError)
-          console.error(
-            "Failed to send logs:",
-            response.status,
-            response.statusText
-          );
-        return;
-      }
-
-      const result = parseBody(await response.text());
-      const rejected = rejectedStreams(result);
-      if (rejected.length > 0) {
-        if (!silentError)
-          console.error("OpenObserve rejected some logs:", rejected);
-      } else if (!silentSuccess) {
-        console.log("successful: ", result === "" ? `${response.status} ${response.statusText}` : result);
-      }
-    } catch (error) {
-      if (!silentError) console.error("Failed to send logs:", error);
+      return { response, text: await response.text() };
+    } finally {
+      clearTimeout(timeout);
+      this.requests.delete(controller);
     }
+  }
+
+  /**
+   * Sends a batch once more after a failed connection or 503, unless that would run past the exit deadline.
+   */
+  private async retried(lines: string[], attempt: number): Promise<boolean> {
+    if (attempt > 1 || this.destroyed || Date.now() + RETRY_DELAY_MS >= this.drainDeadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
+    await this.post(lines, attempt + 1);
+    return true;
   }
 }
 
