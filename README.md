@@ -37,6 +37,8 @@ The transport accepts an options object with the following properties:
 | silentSuccess | No | false | A boolean indicating whether to suppress successful operation messages. |
 | silentError | No | false | A boolean indicating whether to suppress error messages. |
 
+Each log must end with a newline, as pino's always do. When the stream ends (at exit), the remaining logs are sent several requests at a time, so a log without pino's `time` may be stored out of order.
+
 ## Usage
 
 You can use the transport by passing the package name as target, or by importing it directly.
